@@ -222,15 +222,19 @@ class Doctor:
             have = {str(lst.get("id")): (lst.get("title") or "").strip() for lst in out["data"].get("lists", [])}
             missing = [c for c in COLUMNS if str(t.get(c)) not in have]
             renamed = [(c, have[str(t[c])]) for c in COLUMNS if str(t.get(c)) in have and have[str(t[c])] != c]
+            # init finds the built-in columns by type, so renaming one is harmless; it finds the others by title, so a rename would make setup add a duplicate.
             for c in missing:
                 fix = (f"Fix: run  {SETUP}  again; it puts the column back." if c in init_home.CREATABLE
                        else f"Fix: {c!r} is a built-in column; restore it in Basecamp, then run  {SETUP}  again.")
                 self.bad(f"The card table {board!r} is missing its {c!r} column.", fix)
             for c, now in renamed:
-                self.bad(f"The card table {board!r} column {c!r} was renamed to {now!r}.",
-                         f"Fix: rename it back to {c!r} in Basecamp.")
-            if not (missing or renamed):
-                self.ok(f"card table {board!r} and its columns")
+                if c not in init_home.BUILT_IN_TYPES:
+                    self.bad(f"The card table {board!r} column {c!r} was renamed to {now!r}.",
+                             f"Fix: rename it back to {c!r} in Basecamp; init and setup find it by that exact title.")
+            if not missing and not any(c not in init_home.BUILT_IN_TYPES for c, _ in renamed):
+                names = "".join(f"; {c!r} is titled {now!r} (a built-in column, found by type, so no change is needed)"
+                                for c, now in renamed)
+                self.ok(f"card table {board!r} and its columns{names}")
 
     def notifications(self, bc, cfg):
         """The agent's own notifications, which the sync reads every run: readable, and not at Basecamp's unread cap."""

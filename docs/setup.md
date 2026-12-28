@@ -13,7 +13,7 @@ basecamp-mate init https://app.basecamp.com/<account>/projects/<project> --login
 `init` reads the project as the `--login` profile and discovers every id below: the card
 tables in the project's dock, each matched to a backlog repo by its title
 (case-insensitive, surrounding spaces ignored) against the names in the home's
-`data/projects.md`; each table's columns by their exact names; the login's own identity
+`data/projects.md`; each table's Figuring it out, In progress and Ready for QA columns by their exact titles and its built-in Triage, Not now and Done columns by Basecamp's column type; the login's own identity
 (`/my/profile.json`), which must be the `--agent <person id>` given (or, on a re-run
 without it, the existing config's `agent`), recorded as `agent` for
 [the agent check](running.md#the-agent-check); a new home without `--agent` is refused,
@@ -45,7 +45,10 @@ for it, leaves it out of the config, never reads its columns, and the sync never
 it. At least one table must be included. Any other missing or ambiguous table, column,
 repo or identity is refused with a message, and nothing is guessed or written. `--create-missing-columns`
 creates a missing Figuring it out, In progress or Ready for QA column (the only Basecamp
-write `init` makes); Triage, Not now and Done are built in and never created.
+write `init` makes). Triage, Not now and Done are built in and never created: `init` finds them by
+the column type Basecamp gives them (`Kanban::Triage`, `Kanban::NotNowColumn`, `Kanban::DoneColumn`),
+so a board that retitled one (Triage as Queue, say) works as it is. The other three are found by
+exact title. `doctor` notes a renamed built-in column (the sync follows its id) and still asks to rename Figuring it out, In progress or Ready for QA back, since `init` and `setup` find those by title.
 
 Without `--dry-run` it then:
 
