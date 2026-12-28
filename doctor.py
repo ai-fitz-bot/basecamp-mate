@@ -34,8 +34,9 @@ AXI_INSTALL = "npm install -g basecamp-axi, or run it with npx -y basecamp-axi"
 
 
 class Doctor:
-    def __init__(self, runner=subprocess.run, system=None, which=shutil.which, out=print, now=time.time):
+    def __init__(self, runner=subprocess.run, system=None, which=shutil.which, out=print, now=time.time, resolve=None):
         self.run, self.which, self.out, self.now = runner, which, out, now
+        self.resolve = resolve or (lambda tool, path: shutil.which(tool, path=path))  # a tool on a given PATH, not this shell's
         self.system = system or init_home.System(runner=runner)
         self.problems = 0
 
@@ -313,6 +314,7 @@ class Doctor:
                 self.bad(f"{what.capitalize()} runs {gone[0]}, which is gone (was basecamp-mate moved?).",
                          f"Fix: run  {SETUP}  again from where basecamp-mate is now.")
                 continue
+            self.unit_tools(svc, cfg)
             enabled = self.system.systemctl("is-enabled", unit).stdout.strip()
             active = self.system.systemctl("is-active", unit).stdout.strip()
             if enabled != "enabled" or active != "active":
@@ -321,6 +323,38 @@ class Doctor:
                          f"     and if it stops again, look at  journalctl --user -u {svc} -n 50")
             else:
                 self.ok(f"{what} is running")
+
+    def unit_tools(self, service, cfg):
+        """Each tool the config needs resolves on the PATH the timer runs with, read from systemd as it applies it
+        (drop-ins included, specifiers resolved), else systemd's own default. A tool that is on this shell's PATH but not
+        the timer's is the usual rebuilt-host failure."""
+        search = ":".join(init_home.SYSTEMD_PATH)
+        try:
+            r = self.system.systemctl("show", "-p", "Environment", "--value", service)
+            for part in shlex.split(r.stdout) if r.returncode == 0 else ():
+                if part.startswith("PATH="):
+                    search = part[len("PATH="):]
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            pass
+        off = [(t, self.which(t)) for t in init_home.needed_tools(cfg) if not self.resolve(t, search)]
+        folders = []  # one drop-in line must hold every missing folder; a second Environment=PATH would replace the first
+        for _, found in off:
+            folder = os.path.dirname(os.path.abspath(found)) if found else None
+            if folder and folder not in folders:
+                folders.append(folder)
+        for tool, found in off:
+            if found:
+                folder = os.path.dirname(os.path.abspath(found))
+                self.bad(f"The sync timer cannot find {tool}: it is at {found}, but the timer's PATH ({search}) lacks {folder}.",
+                         f"Fix: run  {SETUP}  again, which records the PATH in the timer; or add a drop-in with\n"
+                         f"     systemctl --user edit {service}\n"
+                         f"     [Service]\n     Environment=PATH={':'.join(folders)}:{search}")
+            elif tool == "python3":
+                self.bad("The sync timer cannot find python3.", "Fix: install Python 3.11 or newer.")
+            else:
+                self.bad(f"{tool} is not installed, and the sync needs it.",
+                         "Fix: install it" + (f" (the card mirror reads the task list with it), or turn the card mirror off with  {SETUP}"
+                                              if tool in ("tasks-axi", "lavish-axi", "node") else "") + f", then run  {SETUP}  again.")
 
     def last_sync(self, config):
         log = os.path.join(os.path.dirname(config), "sync.log")
@@ -355,7 +389,8 @@ class Doctor:
         if "infinitary" in low:
             return "Fix: see the Infinitary checks below; docs/infinitary.md has the steps."
         if "tasks-axi" in low:
-            return "Fix: install tasks-axi (the card mirror reads the task list with it), or turn the card mirror off with  " + SETUP
+            return ("Fix: the timer cannot run tasks-axi. If it is installed, the timer's PATH lacks its folder (the timer check above names the fix); "
+                    "otherwise install it (the card mirror reads the task list with it), or turn the card mirror off with  " + SETUP)
         return "Fix: read the lines before it in sync.log; if it keeps failing, run  " + SETUP + "  again."
 
     def wake_check(self, home, cfg):
