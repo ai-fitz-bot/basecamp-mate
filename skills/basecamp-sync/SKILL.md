@@ -1,6 +1,6 @@
 ---
 name: basecamp-sync
-description: Operating contract for a firstmate or second mate whose home mirrors its backlog into a Basecamp project with basecamp-mate (formerly firstmate-basecamp-sync). Use when told to "use this Basecamp project", when setting a home up with `basecamp-mate init` or `basecamp-mate setup`, when checking a home with `basecamp-mate doctor` or `basecamp-mate status`, when the basecamp-sync wake check fires, when handling data/basecamp-sync/pending-comments.jsonl, when putting a decision to the owner as a Basecamp to-do (`basecamp-mate todo`), when posting a report to the Message Board (`basecamp-mate post-message`), when handling an `unmonitored` record (`basecamp-mate unmonitored`), a `ping` record (the owner's direct message), a `mention` or `thread-comment` record (the owner writing on something the agent follows) a `todo-request` record (a to-do assigned to the agent, scheduled or repeating too) or an `advisory` record, or when editing figuring.json, not-now.json, decisions.json, boards.json, extra-repos.json or skip.json.
+description: Operating contract for a firstmate or second mate whose home mirrors its backlog into a Basecamp project with basecamp-mate (formerly firstmate-basecamp-sync). Use when told to "use this Basecamp project", when setting a home up with `basecamp-mate init` or `basecamp-mate setup`, when bringing a home that already has a config up on a new or rebuilt computer with `basecamp-mate restore`, when checking a home with `basecamp-mate doctor` or `basecamp-mate status`, when the basecamp-sync wake check fires, when handling data/basecamp-sync/pending-comments.jsonl, when putting a decision to the owner as a Basecamp to-do (`basecamp-mate todo`), when posting a report to the Message Board (`basecamp-mate post-message`), when handling an `unmonitored` record (`basecamp-mate unmonitored`), a `ping` record (the owner's direct message), a `mention` or `thread-comment` record (the owner writing on something the agent follows) a `todo-request` record (a to-do assigned to the agent, scheduled or repeating too) or an `advisory` record, or when editing figuring.json, not-now.json, decisions.json, boards.json, extra-repos.json or skip.json.
 ---
 
 # Basecamp sync
@@ -50,6 +50,16 @@ setup (sign-in with a link and code, project picker, yes/no questions) that ends
 instead of asking when the login is not signed in. `$SYNC/bin/basecamp-mate doctor` checks
 everything (CLI, sign-in, project, card columns, notifications, the timer, last sync, wake check) and prints
 each problem with its fix; it exits non-zero when something is broken.
+
+A home that already has its `config.json` (restored from a backup onto a new or rebuilt computer) is
+brought up with `basecamp-mate restore --home <home>`, never `init --force`: it keeps the config byte for
+byte, checks every id it names against Basecamp (stopping and naming each one that is gone; add
+`--create-missing-columns` to recreate a lost Figuring it out, In progress or Ready for QA column),
+creates the missing side files, installs the timer units and registers the wake check that matches the
+config. `--download-backup` first fetches the state files from the config's `backup` folder. Give
+`--since <date or time>` when there is no saved notification state, so the first run relays what arrived
+after it and marks older notifications read instead of seeding them all. `basecamp-mate setup` offers the
+same choice on a home that has a config. Run `basecamp-mate doctor` after it.
 
 "Use this Basecamp project with the firstmate login" means:
 

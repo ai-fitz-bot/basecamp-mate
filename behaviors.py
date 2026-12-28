@@ -18,7 +18,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from tools import (ACTION_ID, AUTHORITY, INFINITARY_CARD, INFINITARY_CARD_KEY, NOT_FOUND, THREADS, VERSION, CardGone,
-                   InfinitaryDown, history, item_recording, now_iso, parse_reading, parse_time, plain_lines,
+                   InfinitaryDown, history, item_recording, later_than, now_iso, parse_reading, parse_time, plain_lines,
                    recording_type, thread_count)
 
 COLUMNS = ("Triage", "Not now", "Figuring it out", "In progress", "Ready for QA", "Done")
@@ -2257,6 +2257,11 @@ class Notifications(Behavior):
     follows there, which its thread reader (or, for a chat line, the mention reader)
     records as it would in the project, carrying that project.
 
+    Catch-up: with no saved state the first run seeds every notification, relaying and marking none. `basecamp-mate
+    restore --since <time>` leaves "catch_up_from" in notifications.json (no "items" yet): that first run instead
+    treats each notification whose own Basecamp timestamp (stamp) is after the time as new, relayed like any other, and
+    marks the older unread ones this home reads read without relaying them. Boosts are still seeded.
+
     Boosts: one read of /my/boosts.json, the boosts on the agent's own recordings. Each new
     owner boost runs the reader whose state holds the boosted recording, which records it
     as a `boost` (or the captain's 👍 on an assigned card as an `approval`) once this same
@@ -2319,6 +2324,8 @@ class Notifications(Behavior):
         unread = {str(r.get("id")) for r in data.get("unreads") or []}
         readings = sorted((data.get("unreads") or []) + (data.get("reads") or []), key=stamp)
         first, first_boosts = "items" not in state, "boosts" not in state  # boosts unread on the first run seed later
+        since = t.catch_up_since() if first else None
+        caught = lambda r: since is not None and later_than(stamp(r), since)  # noqa: E731
         cursors, seen = state.get("items") or {}, set(state.get("boosts") or [])
         self.watched = t.watches() if self.others["chat-watch"].on else {}
         self.held = {c: r for c, r in t.watches(held=True).items() if str(r.get("bucket") or t.project) in t.watch_held}
@@ -2327,7 +2334,7 @@ class Notifications(Behavior):
         work, old = [], set()  # work: (ref, mine, [group], check), one per changed notification or new boost
         for r in readings:
             rid = str(r.get("id"))
-            if first or cursors.get(rid) == stamp(r):
+            if (first and not caught(r)) or (not first and cursors.get(rid) == stamp(r)):
                 continue
             if rid not in cursors and prev and history(stamp(r), prev, 300):
                 old.add(rid)  # unread before the last read yet not in it (it fell out of a read and came back): seed it
@@ -2354,14 +2361,17 @@ class Notifications(Behavior):
             return
         handled = {ref for ref, _ in done} | old
         # A new item whose reader failed keeps an empty cursor, so it is retried, never seeded as old.
-        state["items"] = {str(r.get("id")): stamp(r) if first or str(r.get("id")) in handled else cursors.get(str(r.get("id")), "")
-                          for r in readings}
+        state["items"] = {str(r.get("id")): stamp(r) if (first and not caught(r)) or str(r.get("id")) in handled
+                          else cursors.get(str(r.get("id")), "") for r in readings}
+        state.pop("catch_up_from", None)
         state["read_at"] = now
         if boosts is not None:
             listed = {b.get("id") for b in boosts}
             took = listed if first_boosts else seen | {ref[1] for ref in handled if isinstance(ref, tuple)}
             state["boosts"] = sorted(took & listed)
-        mark = sorted({ref for ref, mine in done if mine and ref in unread} | (set(state.get("unmarked") or []) & unread))
+        older = {str(r.get("id")) for r in readings if since is not None and not caught(r) and self.owns(r)} & unread
+        mark = sorted({ref for ref, mine in done if mine and ref in unread} | older
+                      | (set(state.get("unmarked") or []) & unread))
         state["unmarked"] = []
         t.save_json("notifications.json", state)
         if self.mark and mark:
@@ -2373,10 +2383,25 @@ class Notifications(Behavior):
                 t.save_json("notifications.json", state)
         if old:
             t.log(f"notifications: {len(old)} notification(s) from before the last read seeded, not replayed: {', '.join(sorted(old))}")
-        if first:
+        if since is not None:
+            handled_new = sum(1 for r in readings if caught(r) and str(r.get("id")) in handled)
+            t.log(f"notifications: caught up from {since.isoformat()}: {handled_new} newer notification(s) handled, "
+                  f"{len(older)} older unread one(s) marked read; {len(boosts or [])} boost(s) seeded")
+        elif first:
             t.log(f"notifications: started; {len(readings)} notification(s) and {len(boosts or [])} boost(s) seeded, none replayed")
         if done and self.others["inbox-delivery"].on:
             self.others["inbox-delivery"].deliver()
+
+    def owns(self, r):
+        """True when this home reads notification `r`'s scope, so a catch-up may mark it read without relaying it: the
+        project's own, Basecamp's own items, a Ping with Pings on, or anything when this home reads the account (account-wide
+        mentions or to-do requests). Another project's belongs to another home, as everywhere else in this behavior."""
+        if r.get("type") in self.QUIET:
+            return True
+        if r.get("section") == "pings":
+            return self.others["pings"].on
+        return (parse_reading(r)["bucket"] == self.t.project or self.anywhere
+                or self.others["assigned-todos"].account_wide)
 
     def read(self, want, groups):
         """Run each reader `want` names once, in order; returns the groups whose reader had a failed call."""

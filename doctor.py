@@ -196,14 +196,7 @@ class Doctor:
         proj = out.get("data") or {}
         self.ok(f"Basecamp project {proj.get('name')!r}")
         dock = {str(d.get("id")): d for d in proj.get("dock") or []}
-        wants = [(c.get("chat") if isinstance(c, dict) else c, "chat") for c in cfg.get("chats") or []]
-        if cfg.get("message_board"):
-            wants.append((cfg["message_board"], "Message Board"))
-        todos = cfg.get("todos") or {}
-        if todos.get("todoset") and str(todos.get("project") or cfg["project"]) == str(cfg["project"]):
-            wants.append((cfg["todos"]["todoset"], "To-dos"))
-        for q in (cfg.get("checkins") or {}).get("questionnaires", []):
-            wants.append((q, "Automatic Check-ins"))
+        wants = init_home.dock_tools(cfg)
         for tid, what in wants:
             d = dock.get(str(tid))
             if not d or not d.get("enabled"):
@@ -400,9 +393,17 @@ class Doctor:
         except Exception as e:
             todo = [str(e)]
         if todo:
-            self.bad("The agent's wake check is not registered, so new Basecamp messages will not wake it.",
-                     f"Fix: run  {SETUP}  again, or run\n     FM_HOME={shlex.quote(home)} "
-                     f"{shlex.quote(os.path.join(home, 'bin', 'fm-check-register.sh'))} {CHECK_ID}")
+            path = os.path.join(home, "state", f"{CHECK_ID}.check.sh")
+            try:
+                written = open(path).read() == script
+            except OSError:
+                written = False
+            # fm-check-register.sh registers a script that is already in state/; with none there (a rebuilt computer), it
+            # fails, so only `restore` (which writes the script first) fixes that.
+            fix = (f"Fix: run  {SETUP}  again, or run\n     FM_HOME={shlex.quote(home)} "
+                   f"{shlex.quote(os.path.join(home, 'bin', 'fm-check-register.sh'))} {CHECK_ID}" if written else
+                   f"Fix: run  basecamp-mate restore --home {shlex.quote(home)}  (it writes the check script, then registers it).")
+            self.bad("The agent's wake check is not registered, so new Basecamp messages will not wake it.", fix)
         else:
             self.ok("the wake check is registered")
 
