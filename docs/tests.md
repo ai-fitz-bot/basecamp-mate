@@ -250,7 +250,10 @@ never doing it again; a comment with no words; a mirror made before comments wer
 sending none of its old ones; a dry run; and words that start with a dash. Thread replies: a
 new reply brought back once (the captain's own never, the thread read only when `card show`
 counts more), a thread cut short bringing nothing back, a failed post brought back next run,
-a mirror without a thread count learning it without posting, and a dry run. Pressing: the buttons as steps
+a bounded check that every new reply but the captain's, left as its author ended the card,
+reaches the to-do before it completes (over who wrote them, in order, and a first post
+failing once, which keeps the to-do open until it is posted), a mirror without a thread
+count learning it without posting, and a dry run. Pressing: the buttons as steps
 assigned to the captain (never "I'll answer in the message box", "Always allow" only when
 configured, none on a card with questions), the captain's check pressing the stored version's
 button once and a repeated run never pressing again, a participant's or stranger's check
@@ -265,11 +268,23 @@ with steps, a failed step retried, and no MCP action reaching `card act` or `car
 (nothing runs `card close`). The mirror:
 a first mate card mirrored once as a to-do assigned to the captain (its text, buttons and
 questions, shown once), the real secrets card and an unnamed type never mirrored and logged
-once, a sign-in card left out, named types, its own list or project, the cap of 20, a failed
-create retried, a closed card's to-do commented on and completed by its stored id, a card
-still there though missing from the list, a list cut short completing nothing, a not_found on
-one mirror leaving the others working, the captain completing or trashing the to-do closing
-only that mirror and pressing nothing, the 5-minute read-back, Infinitary closed, off or
+once, a sign-in card left out, a card naming a project "leave_out_projects" names (as its
+"from", or in its title, text or a button) left out and logged once, shown at most once, and
+mirrored once the project is taken out of the setting, a bounded check of that rule over
+where a key sits, keys and words only shaped like one, and three settings, named types, its
+own list or project, the cap of 20, a failed create retried, a card already ended or closed
+never mirrored, a closed card (still shown, marked closed) and a card Infinitary has no
+record of each having its to-do commented on and completed by its stored id, a card its author ended completed with a comment saying so, a
+card missing from a whole list that `card show` still answers open staying, a listed card that
+closes before it is shown completed and not redrawn, an empty list counted "0 open cards"
+whole (and one with no count not), a list cut short completing nothing, two bounded checks
+over every answer `card show` can give (open in each place, with or without a version, ended,
+closed each way, or no record; listed or not, in a whole, cut short or empty list: a mirror
+completes exactly when its card is closed, ended or unknown and listed or missing from a
+whole list, and a new card is mirrored exactly when it is open and not listed as ended), a
+not_found on one mirror leaving the others working, the captain completing or trashing the
+to-do closing only that mirror and pressing nothing, the 5-minute read-back, Infinitary
+closed, off or
 missing (nothing changed, one FAILED line, cleared), an answer that is no card list, dry runs,
 the agent's to-do commands refusing a mirror and its comments and boosts never relayed, the
 config's refusals, `init --infinitary-cards` and `doctor`'s line.

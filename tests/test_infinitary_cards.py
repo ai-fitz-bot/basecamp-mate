@@ -1,14 +1,15 @@
-"""Tests for the Infinitary card mirror (behaviors.InfinitaryCards): Infinitary's own decision cards as to-dos assigned to
-the captain, which cards are left out, closing by stored id, a not_found about one mirror only, Infinitary not answering,
-a card list cut short, a dry run, its config and `init --infinitary-cards`, doctor's line, and the agent's to-do commands
+"""Tests for the Infinitary card mirror (behaviors.InfinitaryCards): Infinitary's own decision cards as to-dos assigned
+to the captain, which cards are left out, closing by stored id when a card closes or its author ends it (with bounded
+checks over every answer `card show` can give), a not_found about one mirror only, Infinitary not answering, a card list
+cut short or empty, a dry run, its config and `init --infinitary-cards`, doctor's line, and the agent's to-do commands
 and readers leaving the mirrors alone; and pressing: the buttons as steps, who may press, the press recorded before it
 is made and made at most once per version, checks judged by Basecamp's own times, refusals, and redraws; and comments: a
 comment naming exactly one button pressed through the same path, any other sent to the card's thread, and the thread's
 replies brought back as comments.
 
-infinitary-axi and the basecamp CLI are stubbed: the stub answers `card list`, `card show` and `card thread`, records
-each `card act` and `card reply` without running anything, and fails the test on `card close`. Nothing reaches a real
-Infinitary.
+infinitary-axi and the basecamp CLI are stubbed: the stub answers `card list`, `card show` and `card thread` in the
+shapes Infinitary 0.8.22 prints (a closed card still shown, marked closed), records each `card act` and `card reply`
+without running anything, and fails the test on `card close`. Nothing reaches a real Infinitary.
 """
 import json, os, shutil, sys, tempfile, unittest
 from types import SimpleNamespace
@@ -40,6 +41,19 @@ SECRETS = {"id": "card-secrets-use-ede65a96-edfc-4211-8919-d3e3e7a36bb1", "kind"
 COST = {"id": "card-cost-3829c102", "kind": "decision", "from": "APP-25", "title": "Reduce vulnerabilities passed its limit",
         "body": "Spend more?", "actions": [{"id": "raise", "label": "Raise it", "recommended": True}], "questions": []}
 KEY = "infinitary-card-" + FM["id"]
+# `card show`'s "place" for each label `card list` prints in its place column (Infinitary 0.8.22, cardPlace.ts).
+PLACES = {
+    "on_stack": "on_stack: on the captain's stack, where they can see it",
+    "aside": "aside: put aside by the captain, so it is off their stack until they bring it back or its author answers "
+             "on it",
+    "waiting": "waiting: held off the captain's stack, so they cannot see it, until the first mate's turn ends",
+    "inside card-cost-3829c102 (on_stack)": "inside card-cost-3829c102: a row of that automation card, shown only "
+                                            "inside it, and that card is on the captain's stack, where they can see it",
+    "ended": "ended: its author closed it after the captain saw it, so their stack shows it marked ended until they "
+             "close it",
+}
+# How `card show` says a closed card ended (Infinitary 0.8.22, cards.ts PAST_ENDINGS), and "yes" when it does not say.
+ENDINGS = ("chose", "dismissed", "author-withdrawal", "host-withdrawal", "task-retired", "duplicate", "unknown", "yes")
 
 
 def fm(n, **kw):
@@ -51,13 +65,19 @@ class CardStub(AxiStub, NotifStub):
     """AxiStub's `note`, NotifStub's Basecamp, infinitary-axi's three card reads (`card list`, `card show`, `card
     thread`), its press (`card act`) and its reply (`card reply`), recorded and never run anywhere; `card close` fails the
     test. Basecamp also answers the steps' verbs (create with its created_at, uncomplete, delete), `todos update` and
-    each step's events."""
+    each step's events.
+
+    Cards close as Infinitary 0.8.22 closes them: `close` keeps a closed card showable, from its past cards, and `end`
+    keeps an ended one listed; only a card Infinitary has no record of (one deleted from `cards`) answers "No card"."""
 
     def __init__(self):
         super().__init__()
-        self.cards = {}  # id -> the card as `card show --full` answers it; `card list` lists each
-        self.hidden = set()  # ids `card list` leaves out, though `card show` still finds them
-        self.count = None  # `card list`'s "count", else "<n> of <n>"
+        self.cards = {}  # id -> the open card as `card show --full` answers it, but its place; `card list` lists each
+        self.places = {}  # id -> its place as `card list` labels it (a key of PLACES), else "on_stack"
+        self.past = {}  # id -> a closed card as `card show --full` answers it; `card list` leaves it out
+        self.hidden = set()  # ids `card list` leaves out, though `card show` still finds them open
+        self.stale = {}  # id -> its place: closed cards `card list` still lists, as a list read just before they closed
+        self.count = None  # `card list`'s "count", else "<n> of <n>" ("0 open cards; nothing waits on you" when empty)
         self.card_axi = None  # None: answers; a string: what a refusal prints (exit 1); an exception: raised
         self.list_answer = None  # what `card list` prints instead of its list, when set
         self.card_calls = []
@@ -70,6 +90,7 @@ class CardStub(AxiStub, NotifStub):
         self.reply_answer = None  # None: sent (exit 0); a string: what a refusal prints (exit 1); an exception: raised
         self.threads = {}  # card id -> its thread's replies, as `card thread` lists them
         self.thread_count = None  # `card thread`'s "count", else "<n> of <n>" ("0 replies" when there are none)
+        self.fail_once = set()  # as NotifStub's `fail`, each for the first call it matches only
 
     def __call__(self, cmd, **kw):
         if cmd[0] == AXI and cmd[1] == "card" and cmd[2] == "act":
@@ -90,6 +111,11 @@ class CardStub(AxiStub, NotifStub):
         if cmd[0] == "basecamp":
             args = cmd[3:-3]
             core = args[2:] if args[:1] == ["-P"] else args
+            once = {f for f in self.fail_once if f in " ".join(core)}
+            if once:
+                self.fail_once -= once
+                self.calls.append(core)
+                return SimpleNamespace(stdout=json.dumps({"ok": False, "error": "boom"}), stderr="", returncode=1)
             answer = None if any(f in " ".join(core) for f in self.fail) else self.steps(core)
             if answer is not None:
                 self.calls.append(core)
@@ -110,15 +136,23 @@ class CardStub(AxiStub, NotifStub):
                        "count": self.thread_count or (f"{len(replies)} of {len(replies)}" if replies else "0 replies")}
             elif cmd[2] == "list":
                 assert cmd[3:] == ["--json"], cmd
-                listed = [{k: c[k] for k in ("id", "kind", "title", "from")} for c in self.cards.values()
+                listed = [{"id": c["id"], "title": c["title"], "from": c["from"],
+                           "place": self.places.get(c["id"], "on_stack")} for c in self.cards.values()
                           if c["id"] not in self.hidden]
-                out = {"cards": listed, "count": self.count or f"{len(listed)} of {len(listed)}"}
+                listed += [{"id": cid, "title": self.past.get(cid, {}).get("title", ""),
+                            "from": self.past.get(cid, {}).get("from", ""), "place": place}
+                           for cid, place in self.stale.items()]
+                out = {"cards": listed, "count": self.count or (f"{len(listed)} of {len(listed)}" if listed else
+                                                                "0 open cards; nothing waits on you")}
             else:  # show
                 assert cmd[4:] == ["--full", "--json"], cmd
-                if cmd[3] not in self.cards:
+                if cmd[3] in self.cards:
+                    out = dict(self.cards[cmd[3]], place=PLACES[self.places.get(cmd[3], "on_stack")])
+                elif cmd[3] in self.past:
+                    out = self.past[cmd[3]]
+                else:
                     return SimpleNamespace(stdout=f"error: No card {cmd[3]}\ncode: REFUSED\nhelp[1]: infinitary-axi card list\n",
                                            stderr="", returncode=1)
-                out = self.cards[cmd[3]]
             return SimpleNamespace(stdout=json.dumps(out, indent=2), stderr="", returncode=0)
         if cmd[0] == "basecamp":
             args = cmd[3:-3]
@@ -150,6 +184,20 @@ class CardStub(AxiStub, NotifStub):
         if core[:2] == ["api", "get"] and core[2].endswith("/events.json"):
             return {"ok": True, "data": self.events.get(int(core[2].split("/")[4]), [])}
         return None
+
+    def close(self, cid, how="chose"):
+        """Card `cid` closes in Infinitary (`how` it ended): it leaves `card list`, and `card show` answers it from
+        Infinitary's past cards, "closed" and with no place, version or replies."""
+        card = self.cards.pop(cid)
+        self.places.pop(cid, None)
+        self.past[cid] = dict({k: v for k, v in card.items() if k not in ("version", "place")}, closed=how,
+                              thread="0 replies")
+
+    def end(self, cid):
+        """Card `cid`'s author ends it after the captain saw it: `card list` still lists it, with place "ended", and
+        `card show` answers it with that place and no buttons, until the captain closes it."""
+        self.cards[cid] = dict(self.cards[cid], actions=[])
+        self.places[cid] = "ended"
 
     def check(self, sid, who=CAPTAIN, at="2026-12-13T10:05:00Z", name=None):
         """Someone checks step `sid` at `at` (Basecamp's time for it)."""
@@ -267,6 +315,19 @@ class Mirror(Base):
         self.assertEqual(len(self.stub.made("todos create")), behaviors.MAX_MIRRORS)
         self.assertEqual(self.log().count("20 mirrors are open; more cards wait"), 1)
 
+    def test_a_card_ended_or_closed_before_it_is_mirrored_never_is(self):
+        # A new card that no longer waits on the captain gets no to-do (docs/infinitary.md, "Which cards").
+        two, three = fm(2), fm(3)
+        self.stub.cards.update({two["id"]: two, three["id"]: three})
+        self.stub.end(two["id"])
+        self.stub.close(three["id"])
+        self.stub.stale[three["id"]] = "on_stack"  # listed, but closed by the time it is shown
+        self.poll()
+        self.poll()
+        self.assertEqual([c[2] for c in self.stub.made("todos create")], ["Infinitary: " + FM["title"]])
+        self.assertNotIn(two["id"], self.shows())  # its place in the list says ended: not even shown
+        self.assertEqual(self.log().count(f"left out card {two['id']}: ended by its author"), 1)
+
     def test_a_failed_create_is_tried_again_and_logged_once(self):
         self.stub.fail_create = True
         self.poll()
@@ -279,34 +340,170 @@ class Mirror(Base):
         self.assertNotIn("failing", self.state())
 
 
+# Cards that name a task of project APP, each where Infinitary 0.8.22 writes a task key: a task's merge card by its
+# "from", and first mate cards by a key in their title, text or a button's label.
+APP_MERGE = dict(FM, id="card-merge-31-c0de", title="Merge PR #2788?", body="Its checks passed.", version="m1/a",
+                 actions=[{"id": "merge", "label": "Merge", "recommended": True}], **{"from": "APP-803"})
+APP_TITLE = dict(fm(11), title="APP-797: the nightly import failed twice; run it again?")
+APP_BODY = dict(fm(12), title="Two pull requests wait on a reviewer",
+                body="APP-803 and APP-804 are refreshed and wait on a review.\n\nAsk again tomorrow?")
+APP_BUTTON = dict(fm(13), title="Start the next task in line?", body="It is next in line.",
+                  actions=[{"id": "start", "label": "Start APP-805", "recommended": True},
+                           {"id": "not-now", "label": "Not now", "recommended": False}])
+OPS2 = dict(fm(14), title="OPS2-35 is ready for review: complete Basecamp mirrors when their cards close")
+
+
+class LeaveOutProjects(Base):
+    """The owner's ask: one project's decisions stay out of Basecamp. A card naming a project the config's
+    "leave_out_projects" names is never mirrored (docs/infinitary.md, "Which cards")."""
+
+    def setUp(self):
+        super().setUp()
+        self.stub.cards = {c["id"]: c for c in (FM, APP_MERGE, APP_TITLE, APP_BODY, APP_BUTTON, OPS2)}
+        self.cfg(infinitary_cards={"types": ["fm", "merge"], "leave_out_projects": ["APP"]})
+
+    def test_a_card_naming_a_left_out_project_is_never_mirrored_and_logged_once(self):
+        self.poll()
+        self.poll()
+        self.assertEqual(sorted(c[2] for c in self.stub.made("todos create")),
+                         ["Infinitary: " + FM["title"], "Infinitary: " + OPS2["title"]])
+        for c in (APP_MERGE, APP_TITLE, APP_BODY, APP_BUTTON):
+            self.assertEqual(self.log().count(f"left out card {c['id']}: it names Infinitary project APP, which the "
+                                              "config's \"infinitary_cards\" \"leave_out_projects\" leaves out"), 1)
+        # The list's "from" and title name APP for the first two, so they are never shown; the others are shown once.
+        self.assertEqual(sorted(self.shows()), sorted([FM["id"], OPS2["id"]] * 2 + [APP_BODY["id"], APP_BUTTON["id"]]))
+
+    def test_a_project_taken_out_of_the_setting_has_its_cards_mirrored(self):
+        self.poll()
+        self.cfg(infinitary_cards={"types": ["fm", "merge"], "leave_out_projects": []})
+        self.poll()
+        self.assertEqual(len(self.stub.made("todos create")), 6)
+
+
+class EveryKey(Base):
+    """A bounded check of the rule, on the real sync for every case below: a new card is mirrored exactly when no task
+    key it names (as its "from", or in its title, text or a button's label) is of a project "leave_out_projects" names.
+    Each case starts from a new home with one new card; its expected outcome is typed beside its words."""
+
+    # Words a card may carry, and the project they name: a task key alone, in brackets or before a full stop; or a word
+    # shaped like one that names none.
+    WORDS = (("APP-803", "APP"), ("OPS2-35", "OPS2"), ("(APP-803)", "APP"), ("APP-803.", "APP"),
+             ("APP-803-plan", None), ("xAPP-803", None), ("APP-", None), ("APPLE-803", None), ("app-803", None))
+    # "from" is a task's key, or "your first mate"; never a key among other words.
+    FROM = (("APP-803", "APP"), ("OPS2-35", "OPS2"), ("your first mate", None), ("APP-803-plan", None))
+    SETTINGS = (None, ["APP"], ["OPS2", "APP"])
+
+    def card(self, where, word):
+        if where == "from":
+            return dict(APP_MERGE, **{"from": word})
+        if where == "title":
+            return dict(fm(5), title=f"Review {word} today")
+        if where == "body":
+            return fm(5, body=f"Its pull request is {word} in the backlog.")
+        return fm(5, actions=[{"id": "start", "label": f"Start {word}", "recommended": True}])
+
+    def test_a_new_card_is_mirrored_unless_a_task_key_it_names_is_of_a_left_out_project(self):
+        cases = [("from", w, p) for w, p in self.FROM] + [(where, w, p) for where in ("title", "body", "button")
+                                                          for w, p in self.WORDS]
+        for where, word, project in cases:
+            for setting in self.SETTINGS:
+                with self.subTest(where=where, word=word, setting=setting):
+                    self.tearDown()
+                    self.setUp()
+                    card = self.card(where, word)
+                    self.stub.cards = {card["id"]: card}
+                    opts = {"types": ["fm", "merge"]}
+                    if setting is not None:
+                        opts["leave_out_projects"] = setting
+                    self.cfg(infinitary_cards=opts)
+                    self.poll()
+                    left = project is not None and project in (setting or [])
+                    self.assertEqual(len(self.stub.made("todos create")), 0 if left else 1)
+                    self.assertEqual(f"left out card {card['id']}: it names Infinitary project {project}," in self.log(),
+                                     left)
+
+
 class Close(Base):
     def setUp(self):
         super().setUp()
         self.poll()
         self.tid = self.todos()[KEY]["todo"]
 
+    def notes(self):
+        return [c["content"] for c in self.stub.comments.get(str(self.tid), [])]
+
     def test_a_card_closed_in_infinitary_completes_its_todo_by_id(self):
+        # Infinitary keeps showing a closed card, marked "closed" (docs/infinitary.md, "When the card closes").
         # The to-do's text changed in Basecamp: only its stored id is used.
         self.stub.todo_records[str(self.tid)]["content"] = "renamed by someone"
-        del self.stub.cards[FM["id"]]
+        self.stub.close(FM["id"], "chose")
         self.poll()
         self.poll()
         self.assertEqual(self.stub.made("todos complete"), [["todos", "complete", str(self.tid)]])
         self.assertEqual([c[2] for c in self.stub.made("comments create")], [str(self.tid)])
-        self.assertEqual([c["content"] for c in self.stub.comments[str(self.tid)]], [behaviors.CLOSED_NOTE])
+        self.assertEqual(self.notes(), [behaviors.CLOSED_NOTE])
         rec = self.todos()[KEY]
         self.assertEqual(rec["closed"]["why"], "card closed")
         self.assertIn("completed", rec)
-        self.assertEqual(self.shows(), [FM["id"], FM["id"]])  # shown again once, to learn it is gone; not after
+        self.assertIn(f"card {FM['id']} closed in Infinitary (chose); completed todo {self.tid}", self.log())
+        self.assertEqual(self.shows(), [FM["id"], FM["id"]])  # shown again once, to learn it closed; not after
 
-    def test_a_card_missing_from_the_list_but_still_there_stays(self):
+    def test_a_card_infinitary_has_no_record_of_completes_its_todo(self):
+        # Infinitary forgets a card only with its task; card show then answers "No card".
+        del self.stub.cards[FM["id"]]
+        self.poll()
+        self.assertEqual(self.stub.made("todos complete"), [["todos", "complete", str(self.tid)]])
+        self.assertEqual(self.notes(), [behaviors.CLOSED_NOTE])
+
+    def test_a_card_its_author_ended_completes_its_todo_saying_so(self):
+        # The owner's choice for an ended card (docs/infinitary.md, "When the card closes"): no to-do waits on a card
+        # that can no longer be answered, though Infinitary still lists it, marked ended, until it is closed there.
+        self.stub.end(FM["id"])
+        self.poll()
+        self.poll()
+        self.assertEqual(self.stub.made("todos complete"), [["todos", "complete", str(self.tid)]])
+        self.assertEqual(self.notes(), [behaviors.ENDED_NOTE])
+        self.assertIn("completed", self.todos()[KEY])
+        self.assertIn(f"card {FM['id']} closed in Infinitary (ended by its author); completed todo {self.tid}",
+                      self.log())
+        self.assertEqual(self.stub.made("todos update") + self.stub.made("subtasks delete"), [])  # not redrawn
+
+    def test_a_card_missing_from_a_whole_list_that_card_show_answers_open_stays(self):
+        # Only card show's own answer closes a mirror: a card missing from the list alone never does.
         self.stub.hidden.add(FM["id"])
         self.poll()
-        self.assertEqual(self.stub.made("todos complete"), [])
+        self.poll()
+        self.assertEqual(self.stub.made("todos complete") + self.stub.made("comments create"), [])
         self.assertNotIn("closed", self.todos()[KEY])
+        self.assertEqual(self.shows(), [FM["id"]] * 3)  # mirrored, then shown once a run: still open
+        self.stub.close(FM["id"], "dismissed")
+        self.poll()
+        self.assertEqual(self.stub.made("todos complete"), [["todos", "complete", str(self.tid)]])
+
+    def test_a_listed_card_that_closes_before_it_is_shown_completes_and_is_not_redrawn(self):
+        # The list was read just before the card closed, so card show answers it closed, with no version.
+        self.stub.close(FM["id"], "chose")
+        self.stub.stale[FM["id"]] = "on_stack"
+        self.poll()
+        self.assertEqual(self.stub.made("todos complete"), [["todos", "complete", str(self.tid)]])
+        self.assertEqual(self.notes(), [behaviors.CLOSED_NOTE])
+        self.assertEqual(self.stub.made("todos update") + self.stub.made("subtasks delete"), [])
+        self.assertNotIn("changed in Infinitary", self.log())
+
+    def test_an_empty_card_list_is_whole(self):
+        # With no card open, card list answers an empty list counted "0 open cards; nothing waits on you".
+        for cid in list(self.stub.cards):
+            self.stub.close(cid)
+        self.stub.list_answer = '{"cards": []}'  # an empty list with no count says nothing about being whole
+        self.poll()
+        self.assertEqual(self.stub.made("todos complete"), [])
+        self.assertEqual(self.log().count("the card list holds only some of the open cards"), 1)
+        self.stub.list_answer = None
+        self.poll()
+        self.assertEqual(self.stub.made("todos complete"), [["todos", "complete", str(self.tid)]])
 
     def test_a_list_cut_short_completes_nothing(self):
-        del self.stub.cards[FM["id"]]
+        self.stub.close(FM["id"])
         self.stub.count = "2 of 31"
         self.poll()
         self.poll()
@@ -330,12 +527,12 @@ class Close(Base):
         self.assertNotIn("FAILED", self.log())
         # The bridge goes on: a new card is mirrored, another closed card completes, the gone one is not made again.
         self.stub.cards[three["id"]] = three
-        del self.stub.cards[two["id"]]
+        self.stub.close(two["id"])
         self.poll()
         self.assertEqual(self.stub.made("todos complete"), [["todos", "complete", str(tid2)]])
         self.assertIn("infinitary-card-" + three["id"], self.todos())
         self.assertEqual(len(self.stub.made("todos create")), 3)  # FM, two, three: FM never again
-        del self.stub.cards[FM["id"]]
+        self.stub.close(FM["id"])
         self.poll()
         self.assertEqual(len(self.stub.made("todos complete")), 1)
 
@@ -367,11 +564,92 @@ class Close(Base):
         self.assertEqual(len(reads()), 1)
 
     def test_a_dry_run_completes_nothing(self):
-        del self.stub.cards[FM["id"]]
+        self.stub.close(FM["id"])
         self.poll(dry=True)
         self.assertEqual(self.stub.made("todos complete") + self.stub.made("comments create"), [])
         self.assertNotIn("closed", self.todos()[KEY])
         self.assertIn(f"dry infinitary cards: {KEY}: comment on and complete todo {self.tid}", self.log())
+
+
+class EveryAnswer(Base):
+    """Bounded checks of two rules, each run on the real sync for every case below (docs/infinitary.md, "Which cards"
+    and "When the card closes"): a mirror's to-do completes when, and only when, `card show` says its card no longer
+    waits on the captain (closed, ended by its author, or unknown to Infinitary), read for a card that is listed or
+    missing from a whole list; and a new card gets a to-do only while `card show` answers it open and its list place
+    is not ended. Each case starts from a new home, and its expected outcome is worked out from the case's own words."""
+
+    # What `card show` answers for the mirrored card: open (in some place, with or without a version), or not.
+    OPEN = ("open", "open, a new version", "open, no version", "aside", "waiting",
+            "inside card-cost-3829c102 (on_stack)")
+    GONE = ("ended", "ended, no version", *(f"closed: {how}" for how in ENDINGS), "no record")
+
+    def fresh(self):
+        self.tearDown()
+        self.setUp()
+
+    def answer(self, cid, answer, listed):
+        """Make `card show` answer `answer` for card `cid`, and `card list` list it or leave it out."""
+        s = self.stub
+        if answer.startswith("ended"):
+            s.end(cid)
+            if answer == "ended, no version":
+                del s.cards[cid]["version"]
+        elif answer.startswith("closed: "):
+            s.close(cid, answer[len("closed: "):])
+        elif answer == "no record":
+            del s.cards[cid]
+        elif answer == "open, a new version":
+            s.cards[cid] = dict(s.cards[cid], version="fdc9/7219")
+        elif answer == "open, no version":
+            s.cards[cid] = {k: v for k, v in s.cards[cid].items() if k != "version"}
+        elif answer != "open":
+            s.places[cid] = answer
+        if listed and cid not in s.cards:
+            s.stale[cid] = "on_stack"
+        elif not listed and cid in s.cards:
+            s.hidden.add(cid)
+
+    def test_a_mirror_completes_only_when_card_show_says_its_card_no_longer_waits(self):
+        shapes = ((True, "whole"), (True, "cut short"), (False, "whole"), (False, "cut short"), (False, "empty"))
+        for answer in self.OPEN + self.GONE:
+            for listed, shape in shapes:
+                with self.subTest(answer=answer, listed=listed, list=shape):
+                    self.fresh()
+                    self.poll()
+                    tid = self.todos()[KEY]["todo"]
+                    if shape == "empty":
+                        for cid in (SECRETS["id"], COST["id"]):
+                            self.stub.close(cid)
+                    self.answer(FM["id"], answer, listed)
+                    if shape == "cut short":
+                        self.stub.count = "2 of 31"
+                    self.poll()
+                    self.poll()
+                    completes = answer in self.GONE and (listed or shape != "cut short")
+                    note = behaviors.ENDED_NOTE if answer.startswith("ended") else behaviors.CLOSED_NOTE
+                    self.assertEqual(self.stub.made("todos complete"),
+                                     [["todos", "complete", str(tid)]] if completes else [])
+                    self.assertEqual([c["content"] for c in self.stub.comments.get(str(tid), [])
+                                      if c["content"] in (behaviors.CLOSED_NOTE, behaviors.ENDED_NOTE)],
+                                     [note] if completes else [])
+
+    def test_a_new_card_is_mirrored_only_while_card_show_answers_it_open(self):
+        new = fm(5)
+        for place in ("on_stack", "aside", "waiting", "inside card-cost-3829c102 (on_stack)", "ended"):
+            for answer in ("open", "closed: chose", "no record"):
+                with self.subTest(place=place, answer=answer):
+                    self.fresh()
+                    self.stub.cards = {new["id"]: new}
+                    if answer == "open":
+                        self.answer(new["id"], place if place != "on_stack" else "open", True)
+                    else:
+                        self.answer(new["id"], answer, False)
+                        self.stub.stale[new["id"]] = place  # listed in that place, but gone by the time it is shown
+                    self.poll()
+                    self.poll()
+                    mirrored = answer == "open" and place != "ended"
+                    self.assertEqual(len(self.stub.made("todos create")), 1 if mirrored else 0)
+                    self.assertEqual("infinitary-card-" + new["id"] in self.todos(), mirrored)
 
 
 class Crash(BaseException):
@@ -435,7 +713,7 @@ class Press(Picked):
         self.assertEqual(len(self.comments()), 1)
         self.assertEqual(self.unchecked(), [])
         # The card closes in Infinitary: its to-do is completed by id, saying who answered it.
-        del self.stub.cards[PICK["id"]]
+        self.stub.close(PICK["id"], "chose")
         self.poll()
         self.assertEqual(self.stub.made("todos complete"), [["todos", "complete", str(self.tid)]])
         self.assertEqual(self.comments()[-1], "This card closed in Infinitary after basecamp-mate pressed “Merge it "
@@ -923,6 +1201,37 @@ class ThreadBack(Picked):
         self.assertEqual(len(self.threads_read()), 1)
         self.assertEqual(self.stub.sent, [])  # the agent's own comment is never sent back to the card
 
+    def test_every_new_reply_but_the_captains_reaches_the_todo_before_an_ended_card_completes_it(self):
+        # Rule: every new reply in an ended card's thread but the captain's reaches its to-do, in order, before the
+        # to-do completes, and a run whose post fails completes nothing; an author may reply and end the card in one
+        # turn, as a settle reply to a Basecamp comment does. Bounded over who wrote the replies left as the card ended
+        # (none to three, by the first mate, a crewmate or the captain) and a first post to Basecamp failing once or
+        # not. Expected: each reply not the captain's, in order, then the ended note; the to-do completed once, and not
+        # in a run whose post failed.
+        writers = ((), ("firstmate",), ("crewmate",), ("captain",), ("captain", "firstmate"), ("firstmate", "crewmate"),
+                   ("crewmate", "captain", "firstmate"))
+        said = {"firstmate": "Your first mate replied", "crewmate": "A crewmate replied"}
+        for who in writers:
+            for fails in (False, True):
+                with self.subTest(who=who, fails=fails):
+                    self.tearDown()
+                    self.setUp()
+                    self.grow(*({"who": w, "at": f"2026-12-13T10:0{n}:00.000Z", "text": f"reply {n}"}
+                                for n, w in enumerate(who)))
+                    self.stub.end(PICK["id"])
+                    if fails:
+                        self.stub.fail_once.add("comments create")
+                    self.poll()
+                    self.assertEqual(self.stub.made("todos complete"),
+                                     [] if fails else [["todos", "complete", str(self.tid)]])
+                    self.poll()
+                    made = self.comments_made()
+                    self.assertEqual([c.split(" in the card's")[0] for c in made],
+                                     [said[w] for w in who if w != "captain"] + [behaviors.ENDED_NOTE])
+                    self.assertEqual([c.rsplit("\n\n", 1)[1] for c in made[:-1]],
+                                     [f"reply {n}" for n, w in enumerate(who) if w != "captain"])
+                    self.assertEqual(self.stub.made("todos complete"), [["todos", "complete", str(self.tid)]])
+
     def test_a_thread_cut_short_brings_nothing_back(self):
         self.grow({"who": "firstmate", "at": "2026-12-13T10:06:00.000Z", "text": "Done."})
         self.stub.thread_count = "10 of 14"
@@ -986,7 +1295,7 @@ class Down(Base):
         self.poll()
         tid = self.todos()[KEY]["todo"]
         self.stub.cards[fm(2)["id"]] = fm(2)
-        del self.stub.cards[FM["id"]]
+        self.stub.close(FM["id"])
         self.stub.todo_records[str(tid)]["completed"] = True
         self.recheck()
         for answer in (CLOSED, OFF, FileNotFoundError(AXI)):
@@ -1072,13 +1381,13 @@ class Config(ToolBase):
         self.assertFalse(self.sync().behaviors["infinitary-cards"].on)
         self.cfg(infinitary_cards={})
         b = self.sync().behaviors["infinitary-cards"]
-        self.assertEqual((b.on, b.types, b.axi, b.runs, b.deciders, b.always_allow),
-                         (True, ("fm",), AXI, "each run", "captain", False))
+        self.assertEqual((b.on, b.types, b.axi, b.runs, b.deciders, b.always_allow, b.leave_out),
+                         (True, ("fm",), AXI, "each run", "captain", False, []))
         self.cfg(infinitary_cards={"types": ["fm", "integration"], "list": "9", "project": 555, "deciders": "operators",
-                                   "always_allow": True})
+                                   "always_allow": True, "leave_out_projects": ["APP", "OPS2"]})
         b = self.sync().behaviors["infinitary-cards"]
-        self.assertEqual((b.types, b.list, b.project, b.deciders, b.always_allow),
-                         (("fm", "integration"), "9", 555, "operators", True))
+        self.assertEqual((b.types, b.list, b.project, b.deciders, b.always_allow, b.leave_out),
+                         (("fm", "integration"), "9", 555, "operators", True, ["APP", "OPS2"]))
 
     def test_refused_without_the_infinitary_target_or_a_place_for_its_todos(self):
         self.refuses('needs "inbox": {"target": "infinitary"}', infinitary_cards={})  # no inbox at all
@@ -1098,6 +1407,9 @@ class Config(ToolBase):
         self.refuses('"types" must be a list', infinitary_cards={"types": "fm"})
         self.refuses('"list" must be a Basecamp id', infinitary_cards={"list": "abc"})
         self.refuses('"project" must be a Basecamp id', infinitary_cards={"project": True})
+        for projects in ("APP", ["app"], ["APPLE"], ["A"], ["APP-25"], [25]):
+            self.refuses('"leave_out_projects" must be a list of Infinitary project keys',
+                         infinitary_cards={"leave_out_projects": projects})
 
 
 class Init(unittest.TestCase):
